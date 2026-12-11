@@ -27,7 +27,10 @@ from ..load.whoop import load_cycles_df as load_whoop_cycles_df
 from ..load.whoop import load_journal_daily_df as load_whoop_journal_daily_df
 from ..load.whoop import load_workouts_daily_df as load_whoop_workouts_daily_df
 from .heartrate import load_heartrate_summary_df
-from .screentime import load_category_df, load_screentime_cached
+from .screentime import (
+    load_category_df,
+    load_screentime_daily_df,
+)
 from .sleep import load_sleep_df
 
 logger = logging.getLogger(__name__)
@@ -69,8 +72,9 @@ def load_all_df(
     if "screentime" not in ignore:
         print("\n# Adding screentime")
         if screentime_events is None:
-            screentime_events = load_screentime_cached(fast=fast, since=since)
-        df_time = load_category_df(screentime_events)
+            df_time = load_screentime_daily_df(fast=fast, since=since)
+        else:
+            df_time = load_category_df(screentime_events)
         # df_time = df_time[["Work", "Media", "ActivityWatch"]]
         df = join(df, df_time.add_prefix("time:"))
         print(f"Range: {min(df.index)}/{max(df.index)}")

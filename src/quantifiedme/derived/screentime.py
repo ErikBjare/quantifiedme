@@ -777,15 +777,15 @@ def load_screentime_daily_df(
         ):
             st_events = load_events_smartertime(min_todo_start)
             if st_events:
-                max_st = max(e.timestamp.astimezone(timezone.utc) for e in st_events)
+                max_st = max(ev.timestamp.astimezone(timezone.utc) for ev in st_events)
                 smartertime_empty_after = max_st + timedelta(seconds=1)
-                for e in st_events:
+                for ev in st_events:
                     wk = (
-                        get_week_start(e.timestamp.astimezone(timezone.utc))
+                        get_week_start(ev.timestamp.astimezone(timezone.utc))
                         .date()
                         .isoformat()
                     )
-                    smartertime_by_week[wk].append(e)
+                    smartertime_by_week[wk].append(ev)
             else:
                 smartertime_empty_after = min_todo_start
             del st_events

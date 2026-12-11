@@ -224,7 +224,7 @@ def test_daily_cache_incremental_and_parity(monkeypatch, tmp_path):
         ]
     }
     monkeypatch.setattr(screentime, "load_category_rules", lambda p: rules)
-    monkeypatch.setattr(aw_load, "HAS_MULTIDEVICE", True)
+    monkeypatch.setattr(aw_load, "HAS_MULTIDEVICE", False)
 
     now = datetime.now(tz=timezone.utc)
     sample_events = [
@@ -272,21 +272,21 @@ def test_daily_cache_incremental_and_parity(monkeypatch, tmp_path):
 
     queries: list[tuple[str, datetime, datetime]] = []
 
-    def fake_load_host(awc, host, since, end):
-        queries.append((host[1], since, end))
+    def fake_load_aw(awc, hostname, since, end):
+        queries.append((hostname, since, end))
         return [
             Event(timestamp=e.timestamp, duration=e.duration, data=dict(e.data))
             for e in sample_events
-            if since <= e.timestamp < end and host[1] == "laptop"
+            if since <= e.timestamp < end and hostname == "laptop"
         ]
 
     class _Wrapped:
-        func = staticmethod(fake_load_host)
+        func = staticmethod(fake_load_aw)
 
         def __call__(self, *a, **kw):
-            return fake_load_host(*a, **kw)
+            return fake_load_aw(*a, **kw)
 
-    monkeypatch.setattr(screentime, "load_events_host", _Wrapped())
+    monkeypatch.setattr(screentime, "load_events_activitywatch", _Wrapped())
     monkeypatch.setattr(screentime, "_get_aw_client", lambda testing: _FakeAWC())
 
     since = now - timedelta(days=20)
@@ -300,7 +300,7 @@ def test_daily_cache_incremental_and_parity(monkeypatch, tmp_path):
     assert first_run_queries >= 3
 
     # Verify exact parity against classify + load_category_df
-    aw_research.classify._init_classes(**rules)
+    aw_research.classify._init_classes(new_classes=rules["new_classes"])
     expected = screentime.load_category_df(
         aw_research.classify.classify(
             [

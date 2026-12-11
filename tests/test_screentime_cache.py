@@ -340,3 +340,69 @@ def test_daily_cache_incremental_and_parity(monkeypatch, tmp_path):
     requeried = len(queries) - first_run_queries
     assert 1 <= requeried < first_run_queries
     assert df3.equals(df1)
+
+
+def test_daily_cache_preserves_cross_week_smartertime_tail(monkeypatch, tmp_path):
+    """A SmarterTime event crossing a Monday 00:00Z boundary keeps its Monday tail
+    even when only the Monday week is later refreshed."""
+    import gzip as _gzip
+    import json as _json
+
+    import pandas as pd
+
+    monkeypatch.setattr(screentime, "cache_dir", tmp_path)
+    monkeypatch.setattr(
+        screentime,
+        "load_config",
+        lambda use_example=False: {
+            "data": {"smartertime_buckets": {"phone": str(tmp_path / "st.json")}}
+        },
+    )
+    rules = {"new_classes": [("phone:Chat", "Comms", None)]}
+    monkeypatch.setattr(screentime, "load_category_rules", lambda p: rules)
+
+    # Sunday 23:50Z lasting 20m -> 10m on Sunday (week 1), 10m on Monday (week 2)
+    now = datetime.now(tz=timezone.utc)
+    this_monday = screentime.get_week_start(now)
+    sunday_ev = Event(
+        timestamp=this_monday - timedelta(minutes=10),
+        duration=timedelta(minutes=20),
+        data={"app": "phone:Chat", "title": "phone:Chat"},
+    )
+
+    def fake_st(since):
+        return [
+            Event(
+                timestamp=sunday_ev.timestamp,
+                duration=sunday_ev.duration,
+                data=dict(sunday_ev.data),
+            )
+            for _ in [0]
+            if since < sunday_ev.timestamp
+        ]
+
+    monkeypatch.setattr(screentime, "load_events_smartertime", fake_st)
+
+    since = this_monday - timedelta(days=10)
+    df1 = screentime.load_screentime_daily_df(
+        since=since, datasources=["smartertime_buckets"]
+    )
+    mon_ts = pd.Timestamp(this_monday.date())
+    assert pytest.approx(df1.loc[mon_ts, "Comms"], abs=1e-6) == 10 / 60
+
+    # Mark week 1 as permanently fresh, expire only week 2 (current week), and refresh
+    cache_file = next(tmp_path.glob("screentime-daily-*.json.gz"))
+    with _gzip.open(cache_file, "rt", encoding="utf-8") as f:
+        data = _json.load(f)
+    wk2 = this_monday.date().isoformat()
+    wk1 = (this_monday - timedelta(days=7)).date().isoformat()
+    data["weeks"][wk1]["complete"] = True
+    data["weeks"][wk1]["fetched_at"] = (this_monday + timedelta(days=10)).isoformat()
+    data["weeks"][wk2]["fetched_at"] = (now - timedelta(hours=2)).isoformat()
+    with _gzip.open(cache_file, "wt", encoding="utf-8") as f:
+        _json.dump(data, f)
+
+    df2 = screentime.load_screentime_daily_df(
+        since=since, datasources=["smartertime_buckets"]
+    )
+    assert pytest.approx(df2.loc[mon_ts, "Comms"], abs=1e-6) == 10 / 60

@@ -778,34 +778,46 @@ def load_screentime_daily_df(
         host_lu = {h: _host_last_updated(buckets, h) for h in hosts_specs}
         aw_research.classify._init_classes(**rules)
 
-        # Lazily load SmarterTime only if any uncached week could overlap it
+        # Lazily load SmarterTime only if any uncached week could overlap it.
+        # Load all SmarterTime events (since epoch) when overlapping so events
+        # starting before min_todo_start whose duration crosses into a todo week
+        # still contribute their tail, and smartertime_empty_after reflects the
+        # true global max event end timestamp across all configured files.
         smartertime_by_week: dict[str, list[Event]] = defaultdict(list)
         min_todo_start = min(dtstart for _, dtstart, _ in todo)
+        todo_weeks = {wk for wk, _, _ in todo}
         if "smartertime_buckets" in datasources and (
             smartertime_empty_after is None or min_todo_start < smartertime_empty_after
         ):
-            st_events = load_events_smartertime(min_todo_start)
+            st_events = load_events_smartertime(
+                datetime(1970, 1, 1, tzinfo=timezone.utc)
+            )
             if st_events:
-                max_st = max(ev.timestamp.astimezone(timezone.utc) for ev in st_events)
-                smartertime_empty_after = max_st + timedelta(seconds=1)
+                max_st_end = max(
+                    ev.timestamp.astimezone(timezone.utc) + ev.duration
+                    for ev in st_events
+                )
+                smartertime_empty_after = max_st_end
                 for ev in st_events:
+                    ev_end = ev.timestamp.astimezone(timezone.utc) + ev.duration
+                    if ev_end <= min_todo_start:
+                        continue
                     cur_ev = ev
                     while True:
                         ev_start = cur_ev.timestamp.astimezone(timezone.utc)
                         wk_start = get_week_start(ev_start)
                         wk_end = wk_start + timedelta(days=7)
+                        wk_key = wk_start.date().isoformat()
                         if ev_start + cur_ev.duration > wk_end:
                             part, cur_ev = split_event_on_time(cur_ev, wk_end)
-                            smartertime_by_week[wk_start.date().isoformat()].append(
-                                part
-                            )
+                            if wk_key in todo_weeks:
+                                smartertime_by_week[wk_key].append(part)
                         else:
-                            smartertime_by_week[wk_start.date().isoformat()].append(
-                                cur_ev
-                            )
+                            if wk_key in todo_weeks:
+                                smartertime_by_week[wk_key].append(cur_ev)
                             break
             else:
-                smartertime_empty_after = min_todo_start
+                smartertime_empty_after = datetime(1970, 1, 1, tzinfo=timezone.utc)
             del st_events
 
         def _flush_cache() -> None:

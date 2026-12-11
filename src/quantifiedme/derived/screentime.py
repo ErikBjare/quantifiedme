@@ -17,6 +17,7 @@ from aw_client import ActivityWatchClient
 from aw_core import Event
 from aw_research.util import (
     get_week_start,
+    split_event_on_time,
     split_into_weeks,
     verify_no_overlap,
 )
@@ -788,12 +789,21 @@ def load_screentime_daily_df(
                 max_st = max(ev.timestamp.astimezone(timezone.utc) for ev in st_events)
                 smartertime_empty_after = max_st + timedelta(seconds=1)
                 for ev in st_events:
-                    wk = (
-                        get_week_start(ev.timestamp.astimezone(timezone.utc))
-                        .date()
-                        .isoformat()
-                    )
-                    smartertime_by_week[wk].append(ev)
+                    cur_ev = ev
+                    while True:
+                        ev_start = cur_ev.timestamp.astimezone(timezone.utc)
+                        wk_start = get_week_start(ev_start)
+                        wk_end = wk_start + timedelta(days=7)
+                        if ev_start + cur_ev.duration > wk_end:
+                            part, cur_ev = split_event_on_time(cur_ev, wk_end)
+                            smartertime_by_week[wk_start.date().isoformat()].append(
+                                part
+                            )
+                        else:
+                            smartertime_by_week[wk_start.date().isoformat()].append(
+                                cur_ev
+                            )
+                            break
             else:
                 smartertime_empty_after = min_todo_start
             del st_events
@@ -845,7 +855,7 @@ def load_screentime_daily_df(
 
         _flush_cache()
         for stale in cache_dir.glob("screentime-daily-*.json*"):
-            if stale != path:
+            if stale != path and stale.suffix in (".json", ".gz"):
                 stale.unlink(missing_ok=True)
 
     return _daily_weeks_to_df(

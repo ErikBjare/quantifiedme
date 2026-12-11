@@ -71,6 +71,6 @@ def cached_pickle(
         raise
 
     for stale in base.glob(f"{prefix}-*.pickle*"):
-        if stale != path:
+        if stale != path and stale.suffix in (".pickle", ".gz"):
             stale.unlink(missing_ok=True)
     return value

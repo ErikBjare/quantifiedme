@@ -22,7 +22,7 @@ from aw_research.util import (
 )
 from aw_transform.union_no_overlap import union_no_overlap
 
-from ..cache import cache_dir, memory
+from ..cache import cache_dir, files_fingerprint, memory
 from ..config import _get_config_path, load_config
 from ..load import activitywatch as aw_load
 from ..load.activitywatch import discover_hosts, load_events_host
@@ -326,7 +326,15 @@ def screentime_cache_key(
         },
     }
     if "smartertime_buckets" in datasources:
-        parts["smartertime_buckets"] = config["data"]["smartertime_buckets"]
+        st_cfg = config["data"]["smartertime_buckets"]
+        parts["smartertime_buckets"] = st_cfg
+        st_paths = [
+            Path(p).expanduser()
+            for p in st_cfg.values()
+            if Path(p).expanduser().exists()
+        ]
+        if st_paths:
+            parts["smartertime_fingerprint"] = files_fingerprint(st_paths)
     blob = json.dumps(parts, sort_keys=True, default=str)
     return hashlib.sha256(blob.encode()).hexdigest()[:16]
 

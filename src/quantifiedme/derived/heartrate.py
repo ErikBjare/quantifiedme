@@ -56,10 +56,11 @@ def _heartrate_cache_key(zones: dict[str, int], freq: str) -> str | None:
     except Exception:
         return None
     paths: list[Path] = []
-    if "oura-heartrate" in data_cfg:
-        p = Path(data_cfg["oura-heartrate"]).expanduser()
-        if p.exists():
-            paths.append(p)
+    for key_name in ("oura-heartrate", "oura-sleep"):
+        if key_name in data_cfg:
+            p = Path(data_cfg[key_name]).expanduser()
+            if p.exists():
+                paths.append(p)
     if "fitbit" in data_cfg:
         fb = Path(data_cfg["fitbit"]).expanduser()
         if fb.exists():
@@ -67,7 +68,7 @@ def _heartrate_cache_key(zones: dict[str, int], freq: str) -> str | None:
     if "whoop" in data_cfg:
         wp = Path(data_cfg["whoop"]).expanduser()
         if wp.exists():
-            paths.extend(sorted(wp.glob("*.csv")))
+            paths.extend(sorted(wp.rglob("*.csv")))
     if not paths:
         return None
     blob = json.dumps(

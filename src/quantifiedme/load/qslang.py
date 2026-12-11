@@ -1,16 +1,21 @@
+import hashlib
+import json
 import logging
 from datetime import timedelta
+from pathlib import Path
 
 import joblib
 import numpy as np
 import pandas as pd
 import pint
-from qslang import Event
+from qslang.config import load_config as load_qslang_config
 from qslang.dose import ureg
 from qslang.main import load_events
 from qslang.main import main as qslang_main
 
-from ..cache import memory
+from qslang import Event
+
+from ..cache import cached_pickle, files_fingerprint, memory
 from ..config import load_config
 
 logger = logging.getLogger(__name__)
@@ -54,7 +59,6 @@ def load_df(events: list[Event] | None = None) -> pd.DataFrame:
 def _load_df(
     events_hash: str, date_offset_hours: float, events: list[Event]
 ) -> pd.DataFrame:
-
     with DuplicateFilter(logger):
         for e in events:
             if e.type != "dose":
@@ -147,29 +151,117 @@ def to_series(
     return series
 
 
+def _qslang_sources_cache_key(date_offset_hours: float) -> str | None:
+    """Fingerprint all configured QSlang input files + config for daily cache invalidation."""
+    try:
+        qcfg = load_qslang_config()
+    except Exception:
+        return None
+    data = qcfg.get("data", {})
+    paths: list[Path] = []
+
+    sn_dir = data.get("standardnotes")
+    if sn_dir:
+        p = Path(sn_dir).expanduser()
+        if p.exists():
+            for sep in "._":
+                for ext in ("md", "txt"):
+                    paths.extend(p.glob(f"*{sep}{ext}"))
+
+    sn_exp = data.get("standardnotes_export")
+    if sn_exp:
+        p = Path(sn_exp).expanduser()
+        if p.exists():
+            paths.append(p)
+
+    evernote_dir = Path("./data/private/Evernote")
+    if evernote_dir.exists():
+        paths.extend(evernote_dir.glob("*.md"))
+
+    openelfbar = data.get("openelfbar")
+    if openelfbar:
+        p = Path(openelfbar).expanduser()
+        if p.exists():
+            paths.append(p)
+
+    if not paths:
+        return None
+
+    blob = json.dumps(
+        {
+            "v": 1,
+            "fp": files_fingerprint(paths),
+            "qcfg": qcfg,
+            "date_offset_hours": date_offset_hours,
+        },
+        sort_keys=True,
+        default=str,
+    )
+    return hashlib.sha256(blob.encode()).hexdigest()[:16]
+
+
+def _compute_daily_df(events: list[Event]) -> pd.DataFrame:
+    """Vectorized daily aggregation matching :func:`to_series` per tag/substance."""
+    date_offset_hours = load_config()["me"]["date_offset_hours"]
+    df_src = _load_df.func("", date_offset_hours, events)
+    if df_src.empty:
+        return pd.DataFrame()
+
+    all_dates = pd.DatetimeIndex(df_src["date"])
+    full_idx = pd.date_range(all_dates.min(), all_dates.max(), freq="D")
+
+    tags = sorted({tag for e in events for tag in e.data.get("tags", [])})
+    tag_pivot = (
+        df_src.groupby(["date", "tag"]).size().unstack(fill_value=0)
+        if tags
+        else pd.DataFrame()
+    )
+    if not tag_pivot.empty:
+        tag_pivot.index = pd.DatetimeIndex(tag_pivot.index)
+        tag_pivot = tag_pivot.reindex(full_idx, fill_value=0)
+    tag_cols: dict[str, pd.Series] = {}
+    for tag in tags:
+        if tag in tag_pivot.columns:
+            tag_cols[f"tag:{tag}"] = tag_pivot[tag].astype(float)
+        else:
+            tag_cols[f"tag:{tag}"] = pd.Series(0.0, index=full_idx)
+
+    sub_df = df_src[df_src["substance"].notna() & (df_src["substance"] != "")]
+    subst_cols: dict[str, pd.Series] = {}
+    if not sub_df.empty:
+        sub_pivot = (
+            sub_df.groupby(["date", "substance"])["dose"].sum().unstack(fill_value=0.0)
+        )
+        sub_pivot.index = pd.DatetimeIndex(sub_pivot.index)
+        sub_pivot = sub_pivot.reindex(full_idx, fill_value=0.0)
+        for subst in sub_pivot.columns:
+            col = str(subst).lower().replace("-", "").replace(" ", "")
+            subst_cols[col] = sub_pivot[subst].astype(float)
+
+    df = pd.concat(
+        [
+            pd.DataFrame(tag_cols, index=full_idx),
+            pd.DataFrame(subst_cols, index=full_idx),
+        ],
+        axis=1,
+    )
+    return df.fillna(0.0)
+
+
 def load_daily_df(events: list[Event] | None = None) -> pd.DataFrame:
     """Returns a daily dataframe"""
-    if events is None:
-        events = load_events()
-    df_src = load_df(events)
-    df = pd.DataFrame()
+    if events is not None:
+        return _compute_daily_df(list(events))
 
-    tags = {tag for e in events for tag in e.data.get("tags", [])}
-    series_tags = {
-        f"tag:{tag}": to_series(df_src, tag=tag).replace(np.nan, 0) for tag in tags
-    }
-
-    substances = {s for s in df_src["substance"] if s}
-    series_subst = {
-        subst.lower().replace("-", "").replace(" ", ""): to_series(
-            df_src, substance=subst
-        )
-        for subst in substances
-    }
-    df = pd.concat([df, pd.DataFrame(series_tags), pd.DataFrame(series_subst)], axis=1)
-    df = df.fillna(0)
-
-    return df
+    date_offset_hours = load_config()["me"]["date_offset_hours"]
+    key = _qslang_sources_cache_key(date_offset_hours)
+    if key is None:
+        return _compute_daily_df(list(load_events()))
+    return cached_pickle(
+        "qslang-daily",
+        key,
+        lambda: _compute_daily_df(list(load_events())),
+    )
 
 
 def _missing_dates():

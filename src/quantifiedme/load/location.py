@@ -1,15 +1,15 @@
 import glob
+import hashlib
 import json
 from datetime import datetime
 from pathlib import Path
 
 import click
-import numpy as np
 import pandas as pd
 from matplotlib import pyplot as plt
 from tqdm import tqdm
 
-from ..cache import files_fingerprint, memory
+from ..cache import cached_pickle, files_fingerprint, memory
 from ..config import load_config
 
 
@@ -35,24 +35,43 @@ def load_daily_df(whitelist: list[str] | None = None) -> pd.DataFrame:
     config = load_config()
     me = config["me"]["name"]
     locations = config["locations"]
+    loc_dir = str(Path(config["data"]["location"]).expanduser())
+    files = sorted(Path(f) for f in glob.glob(loc_dir + "/*.json"))
 
-    df = pd.DataFrame(index=pd.DatetimeIndex([]))
-    dfs = load_all_dfs()
+    def _compute() -> pd.DataFrame:
+        df = pd.DataFrame(index=pd.DatetimeIndex([]))
+        dfs = load_all_dfs()
 
-    for location in whitelist or [*locations.keys(), *dfs.keys()]:
-        if location == me:
-            continue
-        if location in locations:
-            loc = locations[location]
-            df[location] = _proximity_to_location(
-                dfs[me], (loc["lat"], loc["long"]), threshold_radius=loc["accuracy"]
-            )
-        elif location in dfs:
-            df[location] = colocate(dfs[me], dfs[location])
-        else:
-            raise ValueError(f"Unknown location {location}")
+        for location in whitelist or [*locations.keys(), *dfs.keys()]:
+            if location == me:
+                continue
+            if location in locations:
+                loc = locations[location]
+                df[location] = _proximity_to_location(
+                    dfs[me], (loc["lat"], loc["long"]), threshold_radius=loc["accuracy"]
+                )
+            elif location in dfs:
+                df[location] = colocate(dfs[me], dfs[location])
+            else:
+                raise ValueError(f"Unknown location {location}")
 
-    return df
+        return df
+
+    if not files:
+        return _compute()
+
+    blob = json.dumps(
+        {
+            "v": 1,
+            "fp": files_fingerprint(files),
+            "me": me,
+            "locations": locations,
+            "whitelist": whitelist,
+        },
+        sort_keys=True,
+    )
+    key = hashlib.sha256(blob.encode()).hexdigest()[:16]
+    return cached_pickle("location-daily", key, _compute)
 
 
 def location_history_to_df(fn, use_inferred_loc=False) -> pd.DataFrame:
@@ -118,7 +137,7 @@ def colocate(df_person1, df_person2, verbose=False) -> pd.DataFrame:
 
     df_close = df[df["dist"] < 0.01].copy()
     df_close["duration"] = df.index.freq.nanos / 3600e9  # Normalize to hours
-    df_close = df_close.resample("24H").apply({"duration": "sum"})
+    df_close = df_close.resample("24h").agg({"duration": "sum"})
     df_close = df_close["duration"]
     # print(df_close)
     if verbose:
@@ -135,7 +154,7 @@ def _proximity_to_location(
     dist = dist[dist < threshold_radius]
     df_dist = pd.DataFrame(dist, columns=["dist"])
     df_dist["duration"] = 10 / 60
-    df_dist = df_dist.resample("24H").apply({"duration": np.sum})  # type: ignore
+    df_dist = df_dist.resample("24h").agg({"duration": "sum"})
     if verbose:
         print(df_dist)
     return df_dist["duration"]

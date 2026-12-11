@@ -8,11 +8,18 @@ data instead. Entries are never evicted; everything under ``cache_dir`` is safe
 to delete (it is recomputed on demand).
 """
 
+import gzip
 import hashlib
-from collections.abc import Iterable
+import os
+import pickle
+import tempfile
+from collections.abc import Callable, Iterable
 from pathlib import Path
+from typing import TypeVar
 
 from joblib import Memory
+
+T = TypeVar("T")
 
 cache_dir = Path("~/.cache/quantifiedme").expanduser()
 
@@ -26,3 +33,44 @@ def files_fingerprint(paths: Iterable[Path]) -> str:
         st = p.stat()
         h.update(f"{p}\0{st.st_size}\0{st.st_mtime_ns}\n".encode())
     return h.hexdigest()
+
+
+def cached_pickle(
+    prefix: str,
+    key: str,
+    compute: Callable[[], T],
+    *,
+    directory: Path | None = None,
+) -> T:
+    """Single-version atomic gzipped pickle cache that evicts stale files for ``prefix``.
+
+    Unlike unbounded ``joblib.Memory`` caches, keeping only the current ``key``
+    per ``prefix`` bounds disk usage to a single compact derived artifact.
+    """
+    base = directory if directory is not None else cache_dir
+    path = base / f"{prefix}-{key}.pickle.gz"
+    if path.exists():
+        try:
+            with gzip.open(path, "rb") as f:
+                return pickle.load(f)
+        except Exception:
+            path.unlink(missing_ok=True)
+
+    value = compute()
+    base.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=base, prefix=f"{path.name}.", suffix=".tmp")
+    try:
+        with (
+            os.fdopen(fd, "wb") as raw_f,
+            gzip.GzipFile(filename="", mode="wb", fileobj=raw_f, compresslevel=3) as gz,
+        ):
+            pickle.dump(value, gz, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+    for stale in base.glob(f"{prefix}-*.pickle*"):
+        if stale != path:
+            stale.unlink(missing_ok=True)
+    return value

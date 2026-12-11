@@ -1,3 +1,4 @@
+import gzip
 import hashlib
 import json
 import logging
@@ -5,17 +6,20 @@ import os
 import pickle
 import tempfile
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
 
 import aw_research.classify
 import click
-import numpy as np
 import pandas as pd
 from aw_client import ActivityWatchClient
 from aw_core import Event
-from aw_research.util import categorytime_per_day, split_into_weeks, verify_no_overlap
+from aw_research.util import (
+    get_week_start,
+    split_into_weeks,
+    verify_no_overlap,
+)
 from aw_transform.union_no_overlap import union_no_overlap
 
 from ..cache import cache_dir, memory
@@ -41,12 +45,21 @@ CACHE_VERSION = 1
 # How long cached screentime events are reused before being fetched again.
 CACHE_TTL = timedelta(days=1)
 
+# Incremental daily-aggregate cache constants (used by load_screentime_daily_df).
+DAILY_CACHE_VERSION = 1
+RECENT_CACHE_TTL = timedelta(hours=1)
+LATE_SYNC_GRACE = timedelta(days=7)
+
 # Cache file names used before the cache was keyed.
 _LEGACY_CACHE_FILES = ("events.pickle", "events_fast.pickle")
 
 
 def _cache_file(fast: bool, key: str) -> Path:
     return cache_dir / f"events-{'fast' if fast else 'full'}-{key}.pickle"
+
+
+def _daily_cache_file(key: str) -> Path:
+    return cache_dir / f"screentime-daily-{key}.json.gz"
 
 
 def _get_aw_client(testing: bool) -> ActivityWatchClient:
@@ -168,6 +181,61 @@ def _discover_aw_hosts(
     )
 
 
+def _parse_iso_utc(ts: str | None) -> datetime | None:
+    if not ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _host_last_updated(buckets: dict, host: tuple) -> datetime | None:
+    """Latest `last_updated` timestamp for a host's primary bucket, or None if unknown."""
+    bid = host[2]
+    b = buckets.get(bid)
+    if not isinstance(b, dict):
+        return None
+    return _parse_iso_utc(b.get("last_updated"))
+
+
+def _load_activitywatch_range(
+    awc: ActivityWatchClient,
+    hosts: list,
+    host_last_updated: dict[tuple, datetime | None],
+    dtstart: datetime,
+    dtend: datetime,
+    *,
+    use_joblib: bool = True,
+) -> list[Event]:
+    """Load and join ActivityWatch events across all active hosts for one time range."""
+    events: list[Event] = []
+    skip_cutoff = dtstart - timedelta(days=1)
+    for host in hosts:
+        lu = host_last_updated.get(host)
+        if lu is not None and lu < skip_cutoff:
+            continue
+        hostname = host[1]
+        if aw_load.HAS_MULTIDEVICE:
+            fn = load_events_host if use_joblib else load_events_host.func
+            events_aw = fn(awc, host, since=dtstart, end=dtend)
+        else:
+            fn = (
+                load_events_activitywatch
+                if use_joblib
+                else load_events_activitywatch.func
+            )
+            events_aw = fn(awc, hostname, since=dtstart, end=dtend)
+        if not events_aw:
+            continue
+        for e in events_aw:
+            e.data["$hostname"] = hostname
+            e.data["$source"] = "activitywatch"
+        events = _join_events(events, events_aw, f"activitywatch {hostname}")
+    return events
+
+
 def _load_activitywatch(
     awc: ActivityWatchClient,
     config,
@@ -188,19 +256,30 @@ def _load_activitywatch(
 
     Where hosts overlap in time, the earlier (higher priority) host wins.
     """
-    hosts = _discover_aw_hosts(awc, config, hostnames)
+    buckets = awc.get_buckets()
+    sec_aw = config["data"].get("activitywatch", {})
+    hosts = discover_hosts(
+        buckets,
+        hostnames=hostnames or sec_aw.get("hostnames") or None,
+        exclude=sec_aw.get("exclude_hostnames", []),
+        include_mobile=sec_aw.get("include_mobile", True),
+    )
     logger.info(f"ActivityWatch hosts (in priority order): {[h[1] for h in hosts]}")
 
     # Split up into weeks, to take advantage of caching
     # TODO: Split up into whole days
     # One query per host, combined here in priority order (first host wins
     # where hosts overlap), so each event keeps its $hostname.
+    host_lu = {h: _host_last_updated(buckets, h) for h in hosts}
     events: list[Event] = []
     for host in hosts:
         hostname = host[1]
+        lu = host_lu.get(host)
         logger.info(f"Getting events for {hostname}...")
         events_aw: list[Event] = []
         for dtstart, dtend in split_into_weeks(since, now):
+            if lu is not None and lu < dtstart - timedelta(days=1):
+                continue
             if aw_load.HAS_MULTIDEVICE:
                 events_aw += load_events_host(awc, host, since=dtstart, end=dtend)
             else:
@@ -504,27 +583,307 @@ def classify(
     return aw_research.classify.classify(events)
 
 
-def load_category_df(events: list[Event]) -> pd.DataFrame:
-    tss = {}
-    all_categories = list({t for e in events for t in e.data["$tags"]})
-    events_by_date = defaultdict(list)
+def _write_json_atomic(path: Path, payload: dict) -> None:
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=cache_dir, prefix=f"{path.name}.", suffix=".tmp")
+    try:
+        with (
+            os.fdopen(fd, "wb") as raw_f,
+            gzip.GzipFile(filename="", mode="wb", fileobj=raw_f, compresslevel=6) as gz,
+        ):
+            gz.write(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def _read_json_gzip(path: Path) -> dict:
+    with gzip.open(path, "rt", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _aggregate_events_by_day(events: list[Event]) -> dict[str, dict]:
+    """Summarize classified events into {iso_date: {'all_s': float, 'cats': {cat: hours}}}."""
+    all_s: dict[date, float] = defaultdict(float)
+    cats: dict[date, dict[str, float]] = defaultdict(lambda: defaultdict(float))
     for e in events:
-        events_by_date[e.timestamp.date()].append(e)
-    for cat in all_categories:
-        try:
-            tss[cat] = categorytime_per_day(events, cat)
-        except Exception as e:
-            if "No events to calculate on" not in str(e):
-                raise
-    df = pd.DataFrame(tss)
-    df = df.replace(np.nan, 0)
+        d = e.timestamp.date()
+        secs = e.duration.total_seconds()
+        all_s[d] += secs
+        hours = secs / 3600.0
+        path = e.data.get("$category_path")
+        if path is None:
+            path = [c.strip() for c in e.data["$category_hierarchy"].split("->")]
+        day_cats = cats[d]
+        for cat in set(path):
+            day_cats[cat] += hours
+    return {
+        d.isoformat(): {"all_s": all_s[d], "cats": dict(cats[d])} for d in sorted(all_s)
+    }
+
+
+def _week_is_fresh(
+    entry: dict,
+    week_end: datetime,
+    now: datetime,
+) -> bool:
+    """Return True if a cached week entry can be reused without re-querying."""
+    fetched_at = _parse_iso_utc(entry.get("fetched_at"))
+    if fetched_at is None:
+        return False
+    # Completed weeks cached after the late-sync grace window never change.
+    if (
+        entry.get("complete")
+        and week_end <= now
+        and fetched_at >= week_end + LATE_SYNC_GRACE
+    ):
+        return True
+    # In-progress or recently closed weeks refresh periodically.
+    return (now - fetched_at) <= RECENT_CACHE_TTL
+
+
+def _daily_weeks_to_df(
+    weeks: dict[str, dict],
+    week_keys: list[str],
+    since_date: date,
+    end_date: date,
+) -> pd.DataFrame:
+    """Assemble the daily category DataFrame from cached per-week summaries."""
+    day_all_s: dict[date, float] = {}
+    cat_daily: dict[str, dict[date, float]] = defaultdict(dict)
+    for wk in week_keys:
+        entry = weeks.get(wk)
+        if not entry:
+            continue
+        for day_str, info in entry.get("days", {}).items():
+            d = date.fromisoformat(day_str)
+            if d < since_date or d > end_date:
+                continue
+            day_all_s[d] = day_all_s.get(d, 0.0) + float(info.get("all_s", 0.0))
+            for cat, hours in info.get("cats", {}).items():
+                cat_daily[cat][d] = cat_daily[cat].get(d, 0.0) + float(hours)
+
+    if not day_all_s:
+        return pd.DataFrame(
+            columns=["All_cols", "All_events"],
+            index=pd.DatetimeIndex([], freq="D"),
+        )
+
+    idx = pd.date_range(min(day_all_s), max(day_all_s), freq="D")
+    dates = [d.date() for d in idx]
+    data = {
+        cat: [day_map.get(d, 0.0) for d in dates] for cat, day_map in cat_daily.items()
+    }
+    df = pd.DataFrame(data, index=idx, dtype=float)
     df["All_cols"] = df.sum(axis=1)
-    # df.index is a DatetimeIndex (from resample), so convert each Timestamp to a
-    # date for the lookup: a pd.Timestamp never equals a datetime.date key.
-    df["All_events"] = [
-        sum((e.duration for e in events_by_date.get(d.date(), [])), start=timedelta(0))
-        for d in df.index
-    ]
+    df["All_events"] = [timedelta(seconds=day_all_s.get(d, 0.0)) for d in dates]
+    return df
+
+
+def load_screentime_daily_df(
+    since: datetime | None = None,
+    datasources: list[DatasourceType] | None = None,
+    hostnames: list[str] | None = None,
+    personal: bool = True,
+    cache: bool = True,
+    awc: ActivityWatchClient | None = None,
+    fast: bool = False,
+) -> pd.DataFrame:
+    """Load the daily categorized screentime DataFrame with incremental weekly caching.
+
+    Processes one UTC week at a time and caches only daily category aggregates
+    in a compact JSON file (~1-2 MB for 5 years), avoiding holding millions of
+    raw ``Event`` objects in RAM or writing gigabytes of raw-event pickles.
+    """
+    del fast  # range is controlled by `since`; all ranges share one incremental cache
+    config = load_config(use_example=not personal)
+    now = datetime.now(tz=timezone.utc)
+    if since is None:
+        since = now - timedelta(days=365)
+    else:
+        assert since.tzinfo
+        since = since.astimezone(timezone.utc)
+
+    datasources = _resolve_datasources(config, datasources)
+    rules = load_category_rules(personal)
+    key = screentime_cache_key(datasources, hostnames, personal, awc, rules)
+    path = _daily_cache_file(key)
+
+    # Discover AW hosts & bucket metadata once (falls back to cached data if offline)
+    buckets: dict = {}
+    hosts_specs: list = []
+    hosts_sig: list[str] | None = None
+    if "activitywatch" in datasources:
+        try:
+            if awc is None:
+                awc = _get_aw_client(not personal)
+            buckets = awc.get_buckets()
+            sec_aw = config["data"].get("activitywatch", {})
+            hosts_specs = discover_hosts(
+                buckets,
+                hostnames=hostnames or sec_aw.get("hostnames") or None,
+                exclude=sec_aw.get("exclude_hostnames", []),
+                include_mobile=sec_aw.get("include_mobile", True),
+            )
+            hosts_sig = sorted(json.dumps(h) for h in hosts_specs)
+        except Exception as e:
+            logger.warning(f"Failed to discover ActivityWatch hosts: {e}")
+            hosts_sig = None
+
+    cached: dict = {}
+    if cache and path.exists():
+        try:
+            raw_cached = _read_json_gzip(path)
+            if raw_cached.get("version") == DAILY_CACHE_VERSION and (
+                hosts_sig is None or raw_cached.get("hosts") == hosts_sig
+            ):
+                cached = raw_cached
+        except Exception as e:
+            logger.warning(f"Ignoring unreadable screentime daily cache {path}: {e}")
+
+    weeks_cache: dict[str, dict] = dict(cached.get("weeks", {}))
+    smartertime_empty_after = _parse_iso_utc(cached.get("smartertime_empty_after"))
+
+    # Align to full UTC weeks [Monday 00:00Z, next Monday 00:00Z) so cache keys
+    # never bust on current-time microseconds.
+    first_week = get_week_start(since)
+    week_ranges: list[tuple[str, datetime, datetime]] = []
+    cur = first_week
+    while cur < now:
+        nxt = cur + timedelta(days=7)
+        week_ranges.append((cur.date().isoformat(), cur, min(nxt, now)))
+        cur = nxt
+
+    todo: list[tuple[str, datetime, datetime]] = []
+    for wk, dtstart, dtend in week_ranges:
+        entry = weeks_cache.get(wk)
+        if (
+            not cache
+            or entry is None
+            or not _week_is_fresh(entry, dtstart + timedelta(days=7), now)
+        ):
+            todo.append((wk, dtstart, dtend))
+
+    if todo and (hosts_sig is not None or "activitywatch" not in datasources):
+        host_lu = {h: _host_last_updated(buckets, h) for h in hosts_specs}
+        aw_research.classify._init_classes(**rules)
+
+        # Lazily load SmarterTime only if any uncached week could overlap it
+        smartertime_by_week: dict[str, list[Event]] = defaultdict(list)
+        min_todo_start = min(dtstart for _, dtstart, _ in todo)
+        if "smartertime_buckets" in datasources and (
+            smartertime_empty_after is None or min_todo_start < smartertime_empty_after
+        ):
+            st_events = load_events_smartertime(min_todo_start)
+            if st_events:
+                max_st = max(e.timestamp.astimezone(timezone.utc) for e in st_events)
+                smartertime_empty_after = max_st + timedelta(seconds=1)
+                for e in st_events:
+                    wk = (
+                        get_week_start(e.timestamp.astimezone(timezone.utc))
+                        .date()
+                        .isoformat()
+                    )
+                    smartertime_by_week[wk].append(e)
+            else:
+                smartertime_empty_after = min_todo_start
+            del st_events
+
+        def _flush_cache() -> None:
+            payload = {
+                "version": DAILY_CACHE_VERSION,
+                "hosts": hosts_sig,
+                "smartertime_empty_after": (
+                    smartertime_empty_after.isoformat()
+                    if smartertime_empty_after is not None
+                    else None
+                ),
+                "weeks": weeks_cache,
+            }
+            _write_json_atomic(path, payload)
+
+        for idx_i, (wk, dtstart, dtend) in enumerate(todo, 1):
+            week_events: list[Event] = []
+            if "activitywatch" in datasources and awc is not None:
+                week_events = _load_activitywatch_range(
+                    awc, hosts_specs, host_lu, dtstart, dtend, use_joblib=False
+                )
+            if "smartertime_buckets" in datasources:
+                st_wk = smartertime_by_week.pop(wk, [])
+                if st_wk:
+                    week_events = _join_events(week_events, st_wk, "smartertime")
+            if "fake" in datasources:
+                fake_wk = list(create_fake_events(start=dtstart, end=dtend))
+                if fake_wk:
+                    week_events = _join_events(week_events, fake_wk, "fake")
+
+            if week_events:
+                week_events = aw_research.classify.classify(week_events)
+                days_agg = _aggregate_events_by_day(week_events)
+            else:
+                days_agg = {}
+
+            week_full_end = dtstart + timedelta(days=7)
+            weeks_cache[wk] = {
+                "fetched_at": now.isoformat(),
+                "complete": week_full_end <= now,
+                "days": days_agg,
+            }
+            del week_events
+
+            if idx_i % 20 == 0:
+                _flush_cache()
+
+        _flush_cache()
+        for stale in cache_dir.glob("screentime-daily-*.json*"):
+            if stale != path:
+                stale.unlink(missing_ok=True)
+
+    return _daily_weeks_to_df(
+        weeks_cache,
+        [wk for wk, _, _ in week_ranges],
+        since.date(),
+        now.date(),
+    )
+
+
+def load_category_df(events: list[Event]) -> pd.DataFrame:
+    if not events:
+        return pd.DataFrame(
+            columns=["All_cols", "All_events"],
+            index=pd.DatetimeIndex([], freq="D"),
+        )
+
+    cat_daily: dict[str, dict[date, float]] = defaultdict(lambda: defaultdict(float))
+    all_events_daily: dict[date, timedelta] = defaultdict(timedelta)
+    min_d: date | None = None
+    max_d: date | None = None
+
+    for e in events:
+        d = e.timestamp.date()
+        if min_d is None or d < min_d:
+            min_d = d
+        if max_d is None or d > max_d:
+            max_d = d
+        dur = e.duration
+        all_events_daily[d] += dur
+        hours = dur.total_seconds() / 3600.0
+        path = e.data.get("$category_path")
+        if path is None:
+            path = [c.strip() for c in e.data["$category_hierarchy"].split("->")]
+        for cat in set(path):
+            cat_daily[cat][d] += hours
+
+    assert min_d is not None and max_d is not None
+    idx = pd.date_range(min_d, max_d, freq="D")
+    dates = [d.date() for d in idx]
+    data = {
+        cat: [day_map.get(d, 0.0) for d in dates] for cat, day_map in cat_daily.items()
+    }
+    df = pd.DataFrame(data, index=idx, dtype=float)
+    df["All_cols"] = df.sum(axis=1)
+    df["All_events"] = [all_events_daily.get(d, timedelta(0)) for d in dates]
     return df
 
 

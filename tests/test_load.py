@@ -134,6 +134,27 @@ def test_qslang_date_offset():
     assert [str(d) for d in df["date"]] == ["2026-12-16", "2026-12-17"]
 
 
+def test_qslang_missing_dates_uses_config_offset(monkeypatch, capsys):
+    """_missing_dates buckets by the configured offset, not a hardcoded one."""
+    import quantifiedme.load.qslang as qsl
+
+    ts = pd.Series(
+        pd.to_datetime(["2026-12-01 12:00", "2026-12-04 05:30", "2026-12-05 12:00"])
+    )
+    monkeypatch.setattr(qsl, "load_df", lambda: pd.DataFrame({"timestamp": ts}))
+    # 05:30 on the 4th is the 4th with a 4h offset, but the 3rd with a 6h offset
+    for offset, missing, present in (
+        (4, "2026, 12, 3", "2026, 12, 4"),
+        (6, "2026, 12, 4", "2026, 12, 3"),
+    ):
+        monkeypatch.setattr(
+            qsl, "load_config", lambda o=offset: {"me": {"date_offset_hours": o}}
+        )
+        qsl._missing_dates()
+        out = capsys.readouterr().out
+        assert missing in out and present not in out, (offset, out)
+
+
 @pytest.mark.slow
 def test_load_screentime():
     events = load_screentime(

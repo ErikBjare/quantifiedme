@@ -267,9 +267,8 @@ def load_daily_df(events: list[Event] | None = None) -> pd.DataFrame:
 def _missing_dates():
     # Useful helper function to find dates without any entries
     df = load_df()
-    dates_with_entries = sorted(
-        {(d + timedelta(hours=-4)).date() for d in df["timestamp"]}
-    )
+    date_offset = timedelta(hours=load_config()["me"]["date_offset_hours"])
+    dates_with_entries = sorted({(d - date_offset).date() for d in df["timestamp"]})
     all_dates = sorted(
         d.date()
         for d in pd.date_range(min(dates_with_entries), max(dates_with_entries))

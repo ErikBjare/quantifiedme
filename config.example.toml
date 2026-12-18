@@ -4,8 +4,9 @@
 [me]
 name = "john"
 
-# Hours of next day to count as being part of the previous day (for past midnight shenanigans)
-date_offset_hours = 5
+# Hours of next day to count as being part of the previous day (for past midnight shenanigans).
+# 4 matches ActivityWatch's default startOfDay (04:00), so days line up with the web UI.
+date_offset_hours = 4
 
 [data]
 # Category rules: "server" (the default when unset) uses the categories configured

@@ -19,6 +19,7 @@ from quantifiedme.load.whoop_api import (
     _local_date,
     _paginate,
     _sleeps_to_df,
+    _sleeps_to_intervals_df,
     _workouts_to_df,
     fetch_collection,
 )
@@ -438,3 +439,26 @@ def test_whoop_dispatches_to_api_when_authorized(
     # The autouse no_api fixture in test_load_whoop.py doesn't apply here;
     # restore the real _use_api in case of cross-module patching.
     assert whoop.load_cycles_df() is sentinel
+
+
+def test_sleeps_to_intervals_keeps_naps_and_unscored_sleeps():
+    df = _sleeps_to_intervals_df([SLEEP_UNSCORED, SLEEP_NAP, SLEEP_SCORED])
+    assert list(df["nap"]) == [False, True, False]
+    assert df["start"].is_monotonic_increasing
+    assert df["start"].iloc[0] == pd.Timestamp("2026-05-09T21:15:00Z")
+    assert df["end"].iloc[0] == pd.Timestamp("2026-05-10T05:00:00Z")
+
+
+def test_fetch_collection_from_cache_only(tmp_path, monkeypatch):
+    cache_file = tmp_path / "sleeps.json"
+    monkeypatch.setattr(whoop_api, "_cache_path", lambda name: cache_file)
+
+    def no_network(*args, **kwargs):
+        raise AssertionError("fetched although fetch=False")
+
+    monkeypatch.setattr(whoop_api, "_paginate", no_network)
+    with pytest.raises(FileNotFoundError):
+        fetch_collection("sleeps", fetch=False)
+    cache_file.write_text(json.dumps([SLEEP_NAP, SLEEP_SCORED]))
+    records = fetch_collection("sleeps", fetch=False)
+    assert [r["id"] for r in records] == [SLEEP_SCORED["id"], "nap-id"]

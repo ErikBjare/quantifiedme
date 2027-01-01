@@ -298,15 +298,25 @@ def _cache_path(name: str) -> Path:
     return Path(platformdirs.user_cache_dir("quantifiedme")) / "whoop" / f"{name}.json"
 
 
-def fetch_collection(name: str, use_cache: bool = True) -> list[dict[str, Any]]:
+def fetch_collection(
+    name: str, use_cache: bool = True, fetch: bool = True
+) -> list[dict[str, Any]]:
     """Fetch a collection, incrementally updating the on-disk cache.
 
     Only records newer than (newest cached − FETCH_OVERLAP) are fetched; the
     overlap window picks up late score revisions. Cached records are upserted
     by id, so re-fetches replace rather than duplicate.
+
+    With ``fetch=False`` only the cache is read. WHOOP rotates the refresh token
+    on every refresh, so when several jobs on a machine use this data, one of
+    them should fetch and the others read what it cached.
     """
     path_api, id_key, ts_key = COLLECTIONS[name]
     cache_file = _cache_path(name)
+    if not fetch:
+        if not cache_file.exists():
+            raise FileNotFoundError(f"No cached WHOOP {name} at {cache_file}")
+        return sorted(json.loads(cache_file.read_text()), key=lambda r: r[ts_key])
 
     cached: dict[str, dict[str, Any]] = {}
     start: datetime | None = None
@@ -384,6 +394,24 @@ def _sleeps_to_df(records: list[dict[str, Any]]) -> pd.DataFrame:
             }
         )
     return _to_daily_df(rows, SLEEP_COLUMNS)
+
+
+def _sleeps_to_intervals_df(records: list[dict[str, Any]]) -> pd.DataFrame:
+    """Sleep records → one row per sleep with its start and end, naps included.
+
+    Unscored sleeps are kept too: their times are known before their score is.
+    """
+    rows = [
+        {
+            "start": pd.Timestamp(r["start"]),
+            "end": pd.Timestamp(r["end"]),
+            "nap": bool(r.get("nap")),
+        }
+        for r in records
+        if r.get("end")
+    ]
+    df = pd.DataFrame(rows, columns=["start", "end", "nap"])
+    return df.sort_values("start").reset_index(drop=True)
 
 
 def _cycles_to_df(
@@ -514,6 +542,11 @@ def load_sleep_df() -> pd.DataFrame:
     return _sleeps_to_df(fetch_collection("sleeps"))
 
 
+def load_sleep_intervals_df(fetch: bool = True) -> pd.DataFrame:
+    """Load when each sleep and nap started and ended, from the WHOOP API."""
+    return _sleeps_to_intervals_df(fetch_collection("sleeps", fetch=fetch))
+
+
 def load_cycles_df() -> pd.DataFrame:
     """Load daily physiological summary (recovery, HRV, RHR, strain) from the WHOOP API."""
     return _cycles_to_df(
@@ -523,9 +556,9 @@ def load_cycles_df() -> pd.DataFrame:
     )
 
 
-def load_workouts_df() -> pd.DataFrame:
+def load_workouts_df(fetch: bool = True) -> pd.DataFrame:
     """Load workout events from the WHOOP API."""
-    return _workouts_to_df(fetch_collection("workouts"))
+    return _workouts_to_df(fetch_collection("workouts", fetch=fetch))
 
 
 # ── CLI ───────────────────────────────────────────────────────────────────────

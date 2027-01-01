@@ -153,6 +153,24 @@ def _load_cycles_standard(d: Path) -> pd.DataFrame:
     return out.sort_index()
 
 
+def _load_sleep_intervals_standard(d: Path) -> pd.DataFrame:
+    """When each sleep and nap in ``sleeps.csv`` started and ended."""
+    path = d / "sleeps.csv"
+    if not path.exists():
+        raise FileNotFoundError(f"Whoop sleeps.csv not found at {path}")
+    df = pd.read_csv(path)
+    # Like the workouts: naive local times, with the offset in "Cycle timezone"
+    out = pd.DataFrame(
+        {
+            "start": _to_utc(df["Sleep onset"], df["Cycle timezone"]),
+            "end": _to_utc(df["Wake onset"], df["Cycle timezone"]),
+            "nap": df["Nap"].astype(str).str.lower() == "true",
+        }
+    )
+    out = out.dropna(subset=["start", "end"])
+    return out.sort_values("start").reset_index(drop=True)
+
+
 def _load_workouts_standard(d: Path) -> pd.DataFrame:
     """Load workout events from ``workouts.csv`` (event-level, one row per workout)."""
     path = d / "workouts.csv"
@@ -434,6 +452,25 @@ def load_sleep_df() -> pd.DataFrame:
     return _load_sleep_gdpr(d)
 
 
+def load_sleep_intervals_df(fetch: bool = True) -> pd.DataFrame:
+    """Load when each sleep and nap started and ended (``start``, ``end``, ``nap``).
+
+    ``load_sleep_df`` has one row per day and leaves the naps out. Available from
+    the API and the standard export format. ``fetch=False`` reads only what the
+    API loader has already cached.
+    """
+    if _use_api():
+        from . import whoop_api
+
+        return whoop_api.load_sleep_intervals_df(fetch=fetch)
+    d = _whoop_dir()
+    if _detect_format(d) != "standard":
+        raise NotImplementedError(
+            "Sleep intervals are only read from the API and the standard Whoop export."
+        )
+    return _load_sleep_intervals_standard(d)
+
+
 def load_cycles_df() -> pd.DataFrame:
     """Load daily physiological cycle summary (recovery, HRV, RHR, strain).
 
@@ -451,12 +488,15 @@ def load_cycles_df() -> pd.DataFrame:
     return _load_cycles_standard(d)
 
 
-def load_workouts_df() -> pd.DataFrame:
-    """Load workout events. Available from the API and the standard export format."""
+def load_workouts_df(fetch: bool = True) -> pd.DataFrame:
+    """Load workout events. Available from the API and the standard export format.
+
+    ``fetch=False`` reads only what the API loader has already cached.
+    """
     if _use_api():
         from . import whoop_api
 
-        return whoop_api.load_workouts_df()
+        return whoop_api.load_workouts_df(fetch=fetch)
     d = _whoop_dir()
     if _detect_format(d) != "standard":
         raise NotImplementedError(

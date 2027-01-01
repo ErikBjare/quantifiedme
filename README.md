@@ -47,6 +47,8 @@ Can load data from:
 
 It also contains a bunch of useful tools for aggregating or otherwise deriving data from the sources, including helper tools for combining multiple sources for the same type of data (see `src/quantifiedme/derived`).
 
+`quantifiedme timeline` combines sleep, workouts and screen time from all devices into one timeline of intervals that don't overlap, for plots with a row per day (`src/quantifiedme/derived/timeline.py`).
+
 ## Notebooks
 
 There is currently only one example notebook.

@@ -70,6 +70,12 @@ def join_neighbours(events: Iterable[Event], gap: timedelta = JOIN_GAP) -> list[
     return out
 
 
+def clip(events: Iterable[Event], since: datetime, until: datetime) -> list[Event]:
+    """The parts of the events between ``since`` and ``until``."""
+    cut = ((max(e.timestamp, since), min(_end(e), until), e.data) for e in events)
+    return [Event(timestamp=a, duration=b - a, data=d) for a, b, d in cut if a < b]
+
+
 def fill_gaps(taken: list[Event], layer: Iterable[Event]) -> list[Event]:
     """``taken`` plus the parts of ``layer`` that fall where nothing is taken.
 
@@ -194,12 +200,12 @@ def _whoop_events(since: datetime, now: datetime, fetch: bool) -> list[list[Even
         (sleep, "sleep", ["nap" if nap else "" for nap in sleep["nap"]]),
         (workouts, "workout", [str(a or "") for a in workouts["activity"]]),
     ):
-        layer = []
-        for start, end, detail in zip(df["start"], df["end"], details, strict=True):
-            a, b = max(start.to_pydatetime(), since), min(end.to_pydatetime(), now)
-            if a < b:
-                layer.append(_event(a, b, state, detail))
-        layers.append(layer)
+        rows = zip(df["start"], df["end"], details, strict=True)
+        events = (
+            _event(start.to_pydatetime(), end.to_pydatetime(), state, detail)
+            for start, end, detail in rows
+        )
+        layers.append(clip(events, since, now))
     return layers
 
 
@@ -217,7 +223,7 @@ def load_timeline_df(
     since = (since or now - timedelta(days=90)).astimezone(timezone.utc)
     layers = [
         *_whoop_events(since, now, fetch),
-        [e for e in _load_screen_events(since, now, awc) if e.timestamp >= since],
+        clip(_load_screen_events(since, now, awc), since, now),
     ]
     return pd.DataFrame(
         [
@@ -249,6 +255,9 @@ def timeline(days: int, json_path: Path | None, fetch: bool):
             for a, b, state, detail in df.itertuples(index=False)
         ]
         json_path.write_text(json.dumps(rows, separators=(",", ":")))
+        return
+    if df.empty:
+        print(f"Nothing recorded in the last {days} days")
         return
     hours = (df["end"] - df["start"]).dt.total_seconds() / 3600
     print(f"{len(df)} intervals, hours per day on average:")

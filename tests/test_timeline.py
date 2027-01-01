@@ -7,6 +7,7 @@ from typing import Any
 import pandas as pd
 import pytest
 from aw_core import Event
+from click.testing import CliRunner
 
 from quantifiedme.derived import timeline as tl
 
@@ -116,6 +117,23 @@ def test_screen_state():
     assert tl.screen_state(classified("mac", "Workshop"), mobile) == "screen"
 
 
+SLEEP_FROM_20_MIN = pd.DataFrame(
+    {
+        "start": [pd.Timestamp(T0 + timedelta(minutes=20))],
+        "end": [pd.Timestamp(T0 + timedelta(minutes=420))],
+        "nap": [False],
+    }
+)
+
+
+def test_command_says_so_when_there_is_nothing(monkeypatch):
+    empty = pd.DataFrame(columns=tl.COLUMNS)
+    monkeypatch.setattr(tl, "load_timeline_df", lambda since, fetch: empty)
+    result = CliRunner().invoke(tl.timeline, ["--days", "7"])
+    assert result.exit_code == 0
+    assert "Nothing recorded in the last 7 days" in result.output
+
+
 @pytest.fixture
 def whoop_data(monkeypatch):
     def at(minutes: float) -> pd.Timestamp:
@@ -146,13 +164,26 @@ def test_whoop_events_are_cut_to_the_range(whoop_data):
 def test_load_timeline_df(whoop_data, monkeypatch):
     now = datetime.now(tz=timezone.utc)
     monkeypatch.setattr(
-        tl, "_load_screen_events", lambda since, now, awc: [ev(400, 620, "work")]
+        tl,
+        "_load_screen_events",
+        # The week before the range is fetched too, and a film may cross its start
+        lambda since, now, awc: [
+            ev(-300, -200, "phone"),
+            ev(-100, 30, "phone"),
+            ev(400, 620, "work"),
+        ],
+    )
+    monkeypatch.setattr(
+        tl.whoop, "load_sleep_intervals_df", lambda fetch: SLEEP_FROM_20_MIN
     )
     df = tl.load_timeline_df(T0, fetch=False)
     assert list(df.columns) == tl.COLUMNS
     assert df["start"].is_monotonic_increasing
     assert all(a <= b for a, b in zip(df["end"], df["start"].iloc[1:], strict=False))
     assert df["end"].max() <= now
+    phone = df[df["state"] == "phone"]
+    assert list(phone["start"]) == [T0]
+    assert list(phone["end"]) == [T0 + timedelta(minutes=20)]
     work = df[df["state"] == "work"].iloc[0]
     assert work["start"] == T0 + timedelta(minutes=420)  # after waking up
     assert work["end"] == T0 + timedelta(minutes=600)  # until the workout

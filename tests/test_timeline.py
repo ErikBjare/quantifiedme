@@ -117,6 +117,26 @@ def test_screen_state():
     assert tl.screen_state(classified("mac", "Workshop"), mobile) == "screen"
 
 
+def test_work_on_one_device_wins_over_a_film_on_another():
+    def on(host: str, a: float, b: float, hierarchy: str) -> Event:
+        e = ev(a, b, "")
+        e.data = {"$hostname": host, "$category_hierarchy": hierarchy}
+        return e
+
+    # Whichever device comes first
+    film = on("xbox", 0, 60, "Media -> Video")
+    work = on("mac", 20, 40, "Work -> Programming")
+    mail = on("pixel", 50, 70, "Work -> Email")
+    expected = [
+        (0, 20, "screen"),
+        (20, 40, "work"),
+        (40, 60, "screen"),
+        (60, 70, "phone"),
+    ]
+    assert spans(tl.by_state([film, work, mail], {"pixel"})) == expected
+    assert spans(tl.by_state([mail, work, film], {"pixel"})) == expected
+
+
 SLEEP_FROM_20_MIN = pd.DataFrame(
     {
         "start": [pd.Timestamp(T0 + timedelta(minutes=20))],

@@ -43,7 +43,7 @@ WORK_CATEGORY = "Work"
 JOIN_GAP = timedelta(seconds=60)
 
 # Bump when what ends up in the cache changes.
-CACHE_VERSION = 1
+CACHE_VERSION = 2
 
 
 def _event(start: datetime, end: datetime, state: str, detail: str = "") -> Event:
@@ -119,6 +119,15 @@ def screen_state(e: Event, mobile_hosts: set[str | None]) -> str:
     return "work" if top == WORK_CATEGORY else "screen"
 
 
+def by_state(classified: list[Event], mobile_hosts: set[str | None]) -> list[Event]:
+    """Classified events of all devices as one timeline, by the priority of the states."""
+    layers: dict[str, list[Event]] = {"work": [], "screen": [], "phone": []}
+    for e in classified:
+        state = screen_state(e, mobile_hosts)
+        layers[state].append(_event(e.timestamp, _end(e), state))
+    return combine(list(layers.values()))
+
+
 def _load_screen_events(
     since: datetime, now: datetime, awc: ActivityWatchClient | None = None
 ) -> list[Event]:
@@ -154,14 +163,16 @@ def _load_screen_events(
         wk = start.date().isoformat()
         entry = weeks.get(wk)
         if entry is None or not st._week_is_fresh(entry, week_end, now):
-            raw = st._load_activitywatch_range(
-                awc, hosts, last_updated, start, end, use_joblib=False
-            )
-            classified = st.classify(raw, True, rules) if raw else []
-            joined = join_neighbours(
-                _event(e.timestamp, _end(e), screen_state(e, mobile))
-                for e in classified
-            )
+            # One host at a time: given several, the loader settles overlaps by
+            # the order of the hosts, and a film on one would hide work on another.
+            raw = [
+                e
+                for host in hosts
+                for e in st._load_activitywatch_range(
+                    awc, [host], last_updated, start, end, use_joblib=False
+                )
+            ]
+            joined = by_state(st.classify(raw, True, rules) if raw else [], mobile)
             entry = weeks[wk] = {
                 "fetched_at": now.isoformat(),
                 "complete": week_end <= now,

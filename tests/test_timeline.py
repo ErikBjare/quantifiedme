@@ -151,7 +151,7 @@ def test_load_timeline_df(whoop_data, monkeypatch):
     df = tl.load_timeline_df(T0, fetch=False)
     assert list(df.columns) == tl.COLUMNS
     assert df["start"].is_monotonic_increasing
-    assert (df["start"].iloc[1:].values >= df["end"].iloc[:-1].values).all()
+    assert all(a <= b for a, b in zip(df["end"], df["start"].iloc[1:], strict=False))
     assert df["end"].max() <= now
     work = df[df["state"] == "work"].iloc[0]
     assert work["start"] == T0 + timedelta(minutes=420)  # after waking up

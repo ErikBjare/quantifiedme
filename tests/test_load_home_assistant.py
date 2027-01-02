@@ -536,6 +536,18 @@ def test_statistics_daily_rows_survive_night_hours(
     assert sorted(df["bedroom_co2"].dropna()) == [601.0, 602.0, 603.0]
 
 
+def test_statistics_few_hourly_rows_are_not_daily(tmp_path: Path) -> None:
+    """One row on each of two dates, six hours apart: only the one at night counts."""
+    path = tmp_path / "s.json"
+    rows = [
+        {"start": "2024-01-09T21:00:00+00:00", "mean": 400.0},
+        {"start": "2024-01-10T03:00:00+00:00", "mean": 1000.0},
+    ]
+    path.write_text(json.dumps({"sensor.wifi_smart_switch_carbon_dioxide": rows}))
+    df = load_daily_df_from_statistics(path, local_tz="Europe/Stockholm")
+    assert df["bedroom_co2"].dropna().to_list() == [1000.0]
+
+
 def test_statistics_one_sensor_at_different_hours(tmp_path: Path) -> None:
     co2 = "sensor.wifi_smart_switch_carbon_dioxide"
     features = [

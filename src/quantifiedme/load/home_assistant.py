@@ -479,14 +479,16 @@ def load_statistics_export(
             continue
         df = pd.DataFrame(rows)
         starts = pd.DatetimeIndex(df["start"].map(_parse_statistics_start))
-        one_per_day = starts.normalize().is_unique
+        # A day can be 23 hours long. A single row can't be told apart, and is kept.
+        gaps = pd.Series(starts.sort_values()).diff().dropna()
+        daily_rows = bool((gaps >= pd.Timedelta(hours=23)).all())
         if local_tz is not None:
             starts = starts.tz_convert(local_tz)
         stat_cols = [c for c in _ROWS_TO_DAY if c in df.columns]
         df = df[stat_cols].astype(float)
         df.index = starts
         df = df.sort_index()
-        if hours is not None and not one_per_day:
+        if hours is not None and not daily_rows:
             inside = _within_hours(pd.DatetimeIndex(df.index), hours)
             df = df[inside.to_numpy()]
         df.index = pd.DatetimeIndex(pd.DatetimeIndex(df.index).date, name="date")

@@ -506,7 +506,7 @@ def test_statistics_hourly_rows_become_days(tmp_path: Path) -> None:
         _hourly_co2(tmp_path / "s.json"), local_tz="Europe/Stockholm"
     )
     co2 = stats["sensor.wifi_smart_switch_carbon_dioxide"]
-    assert list(co2.index.strftime("%F")) == ["2024-01-09", "2024-01-10"]
+    assert [str(d)[:10] for d in co2.index] == ["2024-01-09", "2024-01-10"]
     assert co2.loc["2024-01-09", "mean"] == pytest.approx(400.0)
     assert co2.loc["2024-01-10", "min"] == 390.0
     assert co2.loc["2024-01-10", "max"] == 1010.0

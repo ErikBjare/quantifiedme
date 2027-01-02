@@ -29,6 +29,12 @@ categories = "./categories.example.toml"
 #ha_token_file = "~/.config/quantifiedme/ha_token"  # long-lived access token ($HA_TOKEN takes precedence)
 #entities = ["sensor.phone_daily_steps", "sensor.watch_steps_sensor"]  # daily value = max across entities
 
+# Sauna, CO2 in the bedroom at night and weight from Home Assistant: a JSON export of its long-term
+# statistics, entity id -> rows with start, mean, min, max. Hourly rows, so the night can be told from the day.
+# (These two belong under [data], above any [data.*] table.)
+#ha_statistics_export = "~/ha-statistics.json"
+#ha_local_tz = "Europe/Stockholm"
+
 [data.activitywatch]
 port = 5666
 # Hosts are discovered from bucket metadata (including buckets synced with aw-sync).

@@ -257,20 +257,29 @@ class DailyFeature:
         threshold: If set, the daily aggregate is compared against this value and
                    the output column is a boolean behavior (``agg(day) > threshold``).
                    Days with no readings stay NaN (unknown), never False.
+        hours: If set, ``(start, end)`` in local time: only readings from ``start`` up to
+               but not including ``end`` count, and they belong to that calendar date.
+               ``(0, 7)`` is the night that ended on that date.
     """
 
     name: str
     entity_id: str
     agg: str = "mean"
     threshold: float | None = None
+    hours: tuple[int, int] | None = None
 
 
 # Confirmed against Erik's HA long-term statistics (2026-09-24):
 # - sensor.sauna_probe_temperature has 384 daily rows back to 2025-08-19;
 #   daily max > 60 °C flags a sauna session (threshold stable at 50/60/70 °C).
 #   NB: sensor.sauna_temperature is an *ambient/room* sensor (never > 30 °C) — do not use it.
-# - sensor.s1_pro_multi_sense_e8b4cc_scd40_co2_concentration is an NDIR (SCD40) CO2
-#   reading; shorter coverage (~44 days as of 2026-09-24), going-forward feature.
+# - sensor.wifi_smart_switch_carbon_dioxide is the CO2 meter in the bedroom, since 2026-07-21
+#   (checked 2027-01-02: it rises every night, more so when Erik sleeps there). Only the night
+#   counts: the whole-day mean mostly measures how long the room stood empty.
+#   NB: sensor.s1_pro_multi_sense_e8b4cc_scd40_co2_concentration was used before, but it stays
+#   flat at night: it is not in the bedroom.
+# - sensor.withings_weight holds the last weighing until the next one, so HA's own statistics
+#   have a value every hour. Export only the weighings to get one value per day on the scale.
 DEFAULT_DAILY_FEATURES: list[DailyFeature] = [
     DailyFeature(
         name="sauna",
@@ -280,7 +289,13 @@ DEFAULT_DAILY_FEATURES: list[DailyFeature] = [
     ),
     DailyFeature(
         name="bedroom_co2",
-        entity_id="sensor.s1_pro_multi_sense_e8b4cc_scd40_co2_concentration",
+        entity_id="sensor.wifi_smart_switch_carbon_dioxide",
+        agg="mean",
+        hours=(0, 7),
+    ),
+    DailyFeature(
+        name="weight",
+        entity_id="sensor.withings_weight",
         agg="mean",
     ),
 ]
@@ -288,10 +303,17 @@ DEFAULT_DAILY_FEATURES: list[DailyFeature] = [
 _VALID_AGGS = {"max", "min", "mean", "sum"}
 
 
+def _within_hours(index: pd.DatetimeIndex, hours: tuple[int, int]) -> pd.Series:
+    """True for the timestamps whose hour is in ``[start, end)``."""
+    hour = pd.Series(index.hour, index=index)
+    return (hour >= hours[0]) & (hour < hours[1])
+
+
 def aggregate_daily_features(
     df: pd.DataFrame,
     features: list[DailyFeature] | None = None,
     date_offset_hours: float = 0,
+    local_tz: str | None = None,
 ) -> pd.DataFrame:
     """Aggregate raw HA sensor readings into a daily behavior/feature DataFrame.
 
@@ -307,6 +329,7 @@ def aggregate_daily_features(
             boundaries, matching ``config["me"]["date_offset_hours"]``. Defaults to 0
             (UTC midnight boundaries). Pass the same offset used by the drug/event
             loaders so daily rows align correctly.
+        local_tz: Timezone in which a feature's ``hours`` are meant. Defaults to UTC.
 
     Returns:
         DataFrame indexed by date (midnight-normalized DatetimeIndex) with one column
@@ -330,7 +353,18 @@ def aggregate_daily_features(
         if readings.empty:
             series_list.append(pd.Series(name=feat.name, dtype="float64"))
             continue
-        if date_offset_hours:
+        if feat.hours is not None:
+            # Local calendar dates, without the offset: it would move the first hours of
+            # the night to the day before. Labelled UTC to line up with the other features.
+            local = pd.DatetimeIndex(readings.index).tz_convert(local_tz or "UTC")
+            readings = readings.copy()
+            readings.index = local.tz_localize(None).tz_localize("UTC")
+            inside = _within_hours(pd.DatetimeIndex(readings.index), feat.hours)
+            readings = readings[inside.to_numpy()]
+            if readings.empty:
+                series_list.append(pd.Series(name=feat.name, dtype="float64"))
+                continue
+        elif date_offset_hours:
             readings = readings.copy()
             readings.index = pd.DatetimeIndex(readings.index) - offset
         daily_count = readings.resample("D").count()
@@ -356,6 +390,7 @@ def load_daily_df(
     path: Path | None = None,
     features: list[DailyFeature] | None = None,
     date_offset_hours: float = 0,
+    local_tz: str | None = None,
 ) -> pd.DataFrame:
     """Load daily HA behavior features (sauna, CO2, …) from the local HA SQLite DB.
 
@@ -373,7 +408,9 @@ def load_daily_df(
         features = DEFAULT_DAILY_FEATURES
     entity_ids = sorted({f.entity_id for f in features})
     df = load_sensor_df(path=path, entity_ids=entity_ids)
-    return aggregate_daily_features(df, features, date_offset_hours=date_offset_hours)
+    return aggregate_daily_features(
+        df, features, date_offset_hours=date_offset_hours, local_tz=local_tz
+    )
 
 
 # Long-term statistics rows are already per-period aggregated, so each DailyFeature
@@ -389,8 +426,15 @@ def _parse_statistics_start(value: int | float | str) -> pd.Timestamp:
     return ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
 
 
+# How the rows of one day become one row, when the export has more than one per day.
+# ``sum`` is a running total in HA, so the day's last value is the day's value.
+_ROWS_TO_DAY = {"mean": "mean", "min": "min", "max": "max", "sum": "last"}
+
+
 def load_statistics_export(
-    path: Path, local_tz: str | None = None
+    path: Path,
+    local_tz: str | None = None,
+    hours: dict[str, tuple[int, int]] | None = None,
 ) -> dict[str, pd.DataFrame]:
     """Read a long-term statistics export produced by ``ha.py statistics --json``.
 
@@ -401,7 +445,7 @@ def load_statistics_export(
 
     The export is a JSON object mapping each entity_id to a list of per-period rows,
     each carrying ``start`` plus whichever of ``mean``/``min``/``max``/``sum`` HA keeps
-    for that sensor's ``state_class``.
+    for that sensor's ``state_class``. Periods shorter than a day are combined into days.
 
     Args:
         path: Path to the JSON export file.
@@ -410,6 +454,9 @@ def load_statistics_export(
                   grouping. Without this, a session ending after local midnight but
                   before UTC midnight is attributed to the wrong calendar date. Defaults
                   to UTC (prior behaviour).
+        hours: Optional ``(start, end)`` per entity_id, in ``local_tz``: rows starting
+               outside those hours are left out (see :class:`DailyFeature`). Needs an
+               export with hourly rows.
 
     Returns:
         Mapping from entity_id to a DataFrame indexed by local calendar date with
@@ -431,16 +478,20 @@ def load_statistics_export(
             out[entity_id] = pd.DataFrame()
             continue
         df = pd.DataFrame(rows)
-        dates = df["start"].map(_parse_statistics_start)
-        stat_cols = [c for c in ("mean", "min", "max", "sum") if c in df.columns]
-        df = df[stat_cols].copy()
+        starts = pd.DatetimeIndex(df["start"].map(_parse_statistics_start))
         if local_tz is not None:
-            local_dates = pd.DatetimeIndex(dates).tz_convert(local_tz)
-            df.index = pd.DatetimeIndex(local_dates.date)
-        else:
-            df.index = pd.DatetimeIndex(pd.DatetimeIndex(dates).date)
-        df.index.name = "date"
-        out[entity_id] = df.sort_index()
+            starts = starts.tz_convert(local_tz)
+        stat_cols = [c for c in _ROWS_TO_DAY if c in df.columns]
+        df = df[stat_cols].astype(float)
+        df.index = starts
+        df = df.sort_index()
+        if hours and entity_id in hours:
+            inside = _within_hours(pd.DatetimeIndex(df.index), hours[entity_id])
+            df = df[inside.to_numpy()]
+        df.index = pd.DatetimeIndex(pd.DatetimeIndex(df.index).date, name="date")
+        out[entity_id] = df.groupby(level="date").agg(
+            {c: _ROWS_TO_DAY[c] for c in stat_cols}
+        )
     return out
 
 
@@ -481,7 +532,8 @@ def aggregate_statistics_features(
         entity_df = stats.get(feat.entity_id)
         stat_col = _AGG_TO_STAT_COLUMN[feat.agg]
         if entity_df is None or entity_df.empty or stat_col not in entity_df.columns:
-            series[feat.name] = pd.Series(dtype="float64")
+            # A date index, or joining it with the others would turn their dates into objects.
+            series[feat.name] = pd.Series(dtype="float64", index=pd.DatetimeIndex([]))
             continue
         daily = entity_df[stat_col]
         if feat.threshold is not None:
@@ -514,7 +566,10 @@ def load_daily_df_from_statistics(
         local_tz: Optional timezone for correct local-date attribution (see
                   :func:`load_statistics_export`).
     """
-    stats = load_statistics_export(Path(path), local_tz=local_tz)
+    if features is None:
+        features = DEFAULT_DAILY_FEATURES
+    hours = {f.entity_id: f.hours for f in features if f.hours is not None}
+    stats = load_statistics_export(Path(path), local_tz=local_tz, hours=hours)
     return aggregate_statistics_features(stats, features)
 def create_fake_sensor_df(
     start: str = "2024-01-01",

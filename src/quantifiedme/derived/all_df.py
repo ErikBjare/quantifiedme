@@ -197,7 +197,7 @@ def load_all_df(
             df = join(df, df_journal.add_prefix("journal:"))
 
     if "home_assistant" not in ignore:
-        print("\n# Adding Home Assistant behaviors (sauna, CO2)")
+        print("\n# Adding Home Assistant behaviors (sauna, CO2, weight)")
         # Prefer long-term statistics export (full history) over the SQLite states
         # table (purged after ~10 days). Fall back to SQLite when no export path is set.
         try:
@@ -236,10 +236,13 @@ def load_all_df(
                     logger.warning(
                         f"Statistics export unavailable ({e}); falling back to SQLite"
                     )
-                    df_ha = load_ha_daily_df()
+                    df_ha = load_ha_daily_df(local_tz=local_tz or None)
             else:
                 _date_offset_hours = config.get("me", {}).get("date_offset_hours", 0)
-                df_ha = load_ha_daily_df(date_offset_hours=_date_offset_hours)
+                df_ha = load_ha_daily_df(
+                    date_offset_hours=_date_offset_hours,
+                    local_tz=config.get("data", {}).get("ha_local_tz") or None,
+                )
         except (FileNotFoundError, KeyError, sqlite3.Error) as e:
             logger.warning(f"Skipping home_assistant source: {e}")
         else:

@@ -434,7 +434,7 @@ _ROWS_TO_DAY = {"mean": "mean", "min": "min", "max": "max", "sum": "last"}
 def load_statistics_export(
     path: Path,
     local_tz: str | None = None,
-    hours: dict[str, tuple[int, int]] | None = None,
+    hours: tuple[int, int] | None = None,
 ) -> dict[str, pd.DataFrame]:
     """Read a long-term statistics export produced by ``ha.py statistics --json``.
 
@@ -454,9 +454,9 @@ def load_statistics_export(
                   grouping. Without this, a session ending after local midnight but
                   before UTC midnight is attributed to the wrong calendar date. Defaults
                   to UTC (prior behaviour).
-        hours: Optional ``(start, end)`` per entity_id, in ``local_tz``: rows starting
-               outside those hours are left out (see :class:`DailyFeature`). Needs an
-               export with hourly rows.
+        hours: Optional ``(start, end)`` in ``local_tz``: rows starting outside those hours
+               are left out (see :class:`DailyFeature`). A sensor with one row per day
+               keeps its rows: they describe the whole day, whatever hour they start.
 
     Returns:
         Mapping from entity_id to a DataFrame indexed by local calendar date with
@@ -479,14 +479,15 @@ def load_statistics_export(
             continue
         df = pd.DataFrame(rows)
         starts = pd.DatetimeIndex(df["start"].map(_parse_statistics_start))
+        one_per_day = starts.normalize().is_unique
         if local_tz is not None:
             starts = starts.tz_convert(local_tz)
         stat_cols = [c for c in _ROWS_TO_DAY if c in df.columns]
         df = df[stat_cols].astype(float)
         df.index = starts
         df = df.sort_index()
-        if hours and entity_id in hours:
-            inside = _within_hours(pd.DatetimeIndex(df.index), hours[entity_id])
+        if hours is not None and not one_per_day:
+            inside = _within_hours(pd.DatetimeIndex(df.index), hours)
             df = df[inside.to_numpy()]
         df.index = pd.DatetimeIndex(pd.DatetimeIndex(df.index).date, name="date")
         out[entity_id] = df.groupby(level="date").agg(
@@ -568,9 +569,21 @@ def load_daily_df_from_statistics(
     """
     if features is None:
         features = DEFAULT_DAILY_FEATURES
-    hours = {f.entity_id: f.hours for f in features if f.hours is not None}
-    stats = load_statistics_export(Path(path), local_tz=local_tz, hours=hours)
-    return aggregate_statistics_features(stats, features)
+    # Once per window, so that two features can use the same sensor at different hours.
+    parts = [
+        aggregate_statistics_features(
+            load_statistics_export(Path(path), local_tz=local_tz, hours=hours),
+            [f for f in features if f.hours == hours],
+        )
+        for hours in dict.fromkeys(f.hours for f in features)
+    ]
+    if not parts:
+        return aggregate_statistics_features({}, features)
+    result = pd.concat(parts, axis=1)[[f.name for f in features]].sort_index()
+    result.index.name = "date"
+    return result
+
+
 def create_fake_sensor_df(
     start: str = "2024-01-01",
     end: str = "2024-12-31",

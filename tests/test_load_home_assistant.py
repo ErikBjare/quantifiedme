@@ -522,6 +522,37 @@ def test_statistics_night_hours_in_local_time(tmp_path: Path) -> None:
     }
 
 
+@pytest.mark.parametrize("tz", ["America/New_York", "Europe/Stockholm", None])
+def test_statistics_daily_rows_survive_night_hours(
+    tmp_path: Path, tz: str | None
+) -> None:
+    """A daily row starts at UTC midnight, which is 19:00 in New York."""
+    path = tmp_path / "s.json"
+    rows = [
+        {"start": f"2024-01-0{d}T00:00:00+00:00", "mean": 600.0 + d} for d in (1, 2, 3)
+    ]
+    path.write_text(json.dumps({"sensor.wifi_smart_switch_carbon_dioxide": rows}))
+    df = load_daily_df_from_statistics(path, local_tz=tz)
+    assert sorted(df["bedroom_co2"].dropna()) == [601.0, 602.0, 603.0]
+
+
+def test_statistics_one_sensor_at_different_hours(tmp_path: Path) -> None:
+    co2 = "sensor.wifi_smart_switch_carbon_dioxide"
+    features = [
+        DailyFeature(name="morning", entity_id=co2, hours=(7, 12)),
+        DailyFeature(name="day", entity_id=co2),
+        DailyFeature(name="night", entity_id=co2, hours=(0, 7)),
+    ]
+    df = load_daily_df_from_statistics(
+        _hourly_co2(tmp_path / "s.json"), features, local_tz="Europe/Stockholm"
+    )
+    assert list(df.columns) == ["morning", "day", "night"]
+    row = df.loc["2024-01-10"]
+    assert row["morning"] == pytest.approx(400.0)
+    assert row["night"] == pytest.approx(1000.0)
+    assert 400.0 < row["day"] < 1000.0
+
+
 def test_readings_night_hours_ignore_the_day_offset() -> None:
     """With days starting at 04:00 the night still belongs to the date it ended on."""
     times = pd.date_range("2024-01-09T12:00", "2024-01-10T11:00", freq="h", tz="UTC")

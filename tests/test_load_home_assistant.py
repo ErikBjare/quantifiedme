@@ -279,15 +279,20 @@ def _sauna_readings() -> pd.DataFrame:
         # 2024-01-02: never heated
         ("sensor.sauna_probe_temperature", 19.0, "2024-01-02T08:00:00+00:00"),
         ("sensor.sauna_probe_temperature", 22.0, "2024-01-02T18:00:00+00:00"),
-        # CO2 readings on day 1 only
+        # CO2 readings on day 1 only: two at night, one in the evening that doesn't count
         (
-            "sensor.s1_pro_multi_sense_e8b4cc_scd40_co2_concentration",
+            "sensor.wifi_smart_switch_carbon_dioxide",
             500.0,
-            "2024-01-01T08:00:00+00:00",
+            "2024-01-01T01:00:00+00:00",
         ),
         (
-            "sensor.s1_pro_multi_sense_e8b4cc_scd40_co2_concentration",
+            "sensor.wifi_smart_switch_carbon_dioxide",
             900.0,
+            "2024-01-01T05:00:00+00:00",
+        ),
+        (
+            "sensor.wifi_smart_switch_carbon_dioxide",
+            3000.0,
             "2024-01-01T23:00:00+00:00",
         ),
     ]
@@ -305,7 +310,7 @@ def test_aggregate_daily_features_sauna_boolean() -> None:
     # Day 1 crossed 60 °C → True; day 2 peaked at 22 °C → False
     assert bool(df.loc["2024-01-01", "sauna"]) is True
     assert bool(df.loc["2024-01-02", "sauna"]) is False
-    # CO2 mean of 500 and 900 on day 1
+    # CO2 mean of 500 and 900 on day 1, without the evening's 3000
     assert df.loc["2024-01-01", "bedroom_co2"] == pytest.approx(700.0)
 
 
@@ -369,9 +374,9 @@ def test_aggregate_daily_features_index_union() -> None:
     # sauna: 1 day; co2: 3 days — result must have 3 rows, not 1
     rows = [
         ("sensor.sauna_probe_temperature", 80.0, "2024-01-01T12:00:00+00:00"),
-        ("sensor.s1_pro_multi_sense_e8b4cc_scd40_co2_concentration", 800.0, "2024-01-01T08:00:00+00:00"),
-        ("sensor.s1_pro_multi_sense_e8b4cc_scd40_co2_concentration", 900.0, "2024-01-02T08:00:00+00:00"),
-        ("sensor.s1_pro_multi_sense_e8b4cc_scd40_co2_concentration", 950.0, "2024-01-03T08:00:00+00:00"),
+        ("sensor.wifi_smart_switch_carbon_dioxide", 800.0, "2024-01-01T03:00:00+00:00"),
+        ("sensor.wifi_smart_switch_carbon_dioxide", 900.0, "2024-01-02T03:00:00+00:00"),
+        ("sensor.wifi_smart_switch_carbon_dioxide", 950.0, "2024-01-03T03:00:00+00:00"),
     ]
     df = pd.DataFrame(rows, columns=["entity_id", "state", "ts"])
     df["timestamp"] = pd.to_datetime(df["ts"], utc=True)
@@ -410,7 +415,7 @@ def _write_statistics_export(path: Path) -> Path:
             {"start": 1704067200000, "mean": 40.0, "min": 20.0, "max": 82.0},
             {"start": 1704153600000, "mean": 20.5, "min": 19.0, "max": 22.0},
         ],
-        "sensor.s1_pro_multi_sense_e8b4cc_scd40_co2_concentration": [
+        "sensor.wifi_smart_switch_carbon_dioxide": [
             # ISO-string start form; day 1 only
             {"start": "2024-01-01T00:00:00+00:00", "mean": 700.0, "min": 500.0, "max": 900.0},
         ],
@@ -426,7 +431,7 @@ def test_load_statistics_export_parses_both_start_formats(tmp_path: Path) -> Non
     assert sauna.index.name == "date"
     assert sauna.loc["2024-01-01", "max"] == 82.0
     # ISO-string start parsed to the same date-normalized index
-    co2 = stats["sensor.s1_pro_multi_sense_e8b4cc_scd40_co2_concentration"]
+    co2 = stats["sensor.wifi_smart_switch_carbon_dioxide"]
     assert co2.loc["2024-01-01", "mean"] == 700.0
 
 
@@ -475,6 +480,122 @@ def test_load_daily_df_from_statistics(tmp_path: Path) -> None:
     df = load_daily_df_from_statistics(path)
     assert "sauna" in df.columns
     assert bool(df.loc["2024-01-01", "sauna"]) is True
+
+
+def _hourly_co2(path: Path) -> Path:
+    """Hourly rows for one night in Stockholm (UTC+1): 400 ppm outside 00-07, 1000 inside."""
+    hours = pd.date_range("2024-01-09T12:00", "2024-01-10T11:00", freq="h", tz="UTC")
+    local = hours.tz_convert("Europe/Stockholm")
+    rows = [
+        {
+            "start": int(t.timestamp() * 1000),
+            "mean": v,
+            "min": v - 10,
+            "max": v + 10,
+        }
+        for t, v in zip(
+            hours, [1000.0 if h < 7 else 400.0 for h in local.hour], strict=True
+        )
+    ]
+    path.write_text(json.dumps({"sensor.wifi_smart_switch_carbon_dioxide": rows}))
+    return path
+
+
+def test_statistics_hourly_rows_become_days(tmp_path: Path) -> None:
+    stats = load_statistics_export(
+        _hourly_co2(tmp_path / "s.json"), local_tz="Europe/Stockholm"
+    )
+    co2 = stats["sensor.wifi_smart_switch_carbon_dioxide"]
+    assert [str(d)[:10] for d in co2.index] == ["2024-01-09", "2024-01-10"]
+    assert co2.loc["2024-01-09", "mean"] == pytest.approx(400.0)
+    assert co2.loc["2024-01-10", "min"] == 390.0
+    assert co2.loc["2024-01-10", "max"] == 1010.0
+
+
+def test_statistics_night_hours_in_local_time(tmp_path: Path) -> None:
+    """The night counts on the date it ended, and its first hour is 23:00 UTC the day before."""
+    df = load_daily_df_from_statistics(
+        _hourly_co2(tmp_path / "s.json"), local_tz="Europe/Stockholm"
+    )
+    assert df["bedroom_co2"].dropna().to_dict() == {
+        pd.Timestamp("2024-01-10"): pytest.approx(1000.0)
+    }
+
+
+@pytest.mark.parametrize("tz", ["America/New_York", "Europe/Stockholm", None])
+def test_statistics_daily_rows_survive_night_hours(
+    tmp_path: Path, tz: str | None
+) -> None:
+    """A daily row starts at UTC midnight, which is 19:00 in New York."""
+    path = tmp_path / "s.json"
+    rows = [
+        {"start": f"2024-01-0{d}T00:00:00+00:00", "mean": 600.0 + d} for d in (1, 2, 3)
+    ]
+    path.write_text(json.dumps({"sensor.wifi_smart_switch_carbon_dioxide": rows}))
+    df = load_daily_df_from_statistics(path, local_tz=tz)
+    assert sorted(df["bedroom_co2"].dropna()) == [601.0, 602.0, 603.0]
+
+
+def test_statistics_few_hourly_rows_are_not_daily(tmp_path: Path) -> None:
+    """One row on each of two dates, six hours apart: only the one at night counts."""
+    path = tmp_path / "s.json"
+    rows = [
+        {"start": "2024-01-09T21:00:00+00:00", "mean": 400.0},
+        {"start": "2024-01-10T03:00:00+00:00", "mean": 1000.0},
+    ]
+    path.write_text(json.dumps({"sensor.wifi_smart_switch_carbon_dioxide": rows}))
+    df = load_daily_df_from_statistics(path, local_tz="Europe/Stockholm")
+    assert df["bedroom_co2"].dropna().to_list() == [1000.0]
+
+
+def test_statistics_one_sensor_at_different_hours(tmp_path: Path) -> None:
+    co2 = "sensor.wifi_smart_switch_carbon_dioxide"
+    features = [
+        DailyFeature(name="morning", entity_id=co2, hours=(7, 12)),
+        DailyFeature(name="day", entity_id=co2),
+        DailyFeature(name="night", entity_id=co2, hours=(0, 7)),
+    ]
+    df = load_daily_df_from_statistics(
+        _hourly_co2(tmp_path / "s.json"), features, local_tz="Europe/Stockholm"
+    )
+    assert list(df.columns) == ["morning", "day", "night"]
+    row = df.loc["2024-01-10"]
+    assert row["morning"] == pytest.approx(400.0)
+    assert row["night"] == pytest.approx(1000.0)
+    assert 400.0 < row["day"] < 1000.0
+
+
+def test_readings_night_hours_ignore_the_day_offset() -> None:
+    """With days starting at 04:00 the night still belongs to the date it ended on."""
+    times = pd.date_range("2024-01-09T12:00", "2024-01-10T11:00", freq="h", tz="UTC")
+    night = times.tz_convert("Europe/Stockholm").hour < 7
+    df = pd.DataFrame(
+        {
+            "entity_id": "sensor.wifi_smart_switch_carbon_dioxide",
+            "state": [1000.0 if n else 400.0 for n in night],
+        },
+        index=times,
+    )
+    out = aggregate_daily_features(
+        df, date_offset_hours=4, local_tz="Europe/Stockholm"
+    )
+    assert out["bedroom_co2"].dropna().to_dict() == {
+        pd.Timestamp("2024-01-10"): pytest.approx(1000.0)
+    }
+
+
+def test_statistics_weight_only_on_days_with_a_weighing(tmp_path: Path) -> None:
+    path = tmp_path / "s.json"
+    rows = [
+        {"start": "2024-01-01T19:00:00+00:00", "mean": 80.0, "min": 80.0, "max": 80.0},
+        {"start": "2024-01-04T07:00:00+00:00", "mean": 79.0, "min": 79.0, "max": 79.0},
+    ]
+    path.write_text(json.dumps({"sensor.withings_weight": rows}))
+    df = load_daily_df_from_statistics(path, local_tz="Europe/Stockholm")
+    assert df["weight"].dropna().to_dict() == {
+        pd.Timestamp("2024-01-01"): 80.0,
+        pd.Timestamp("2024-01-04"): 79.0,
+    }
 
 
 def test_create_fake_sensor_df() -> None:
